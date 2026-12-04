@@ -24,6 +24,11 @@ from cornea.preprocessing.cohort import (
     assign_train_test,
     deduplicate_images,
 )
+from cornea.preprocessing.dataset import (
+    CorneaDataset,
+    cache_resized_images,
+    make_transforms,
+)
 from cornea.training.metrics import classification_metrics
 from cornea.training.trainer import Trainer, TrainerConfig
 from scripts.run import create_sweep_directory, main
@@ -71,6 +76,35 @@ class TrainingTests(unittest.TestCase):
         self.assertEqual(metrics.loc[0, "sensitivity"], .5)
         self.assertEqual(metrics.loc[0, "specificity"], 1)
         np.testing.assert_array_equal(matrices, [[[2, 0], [1, 1]]])
+
+    def test_resize_cache_preserves_masks_augmentation_and_fold_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rows = []
+            for index in range(3):
+                path = root / f"{index}.png"
+                pixels = np.roll(np.arange(15 * 19 * 3, dtype=np.uint8).reshape(15, 19, 3), index, axis=1)
+                Image.fromarray(pixels).save(path)
+                rows.append({"image_path": str(path), "fungal": index % 2,
+                             "cornea_left": 2 + index, "cornea_top": 2, "cornea_right": 16, "cornea_bottom": 13})
+            frame = pd.DataFrame(rows)
+            config = load_config().transforms
+            config.image_size = 12
+            transform = make_transforms(config, training=True)
+            cache = root / "resized.npy"
+            cache_resized_images(frame, config, ["fungal"], cache)
+            subset = frame.iloc[[2, 0]]
+            disk = CorneaDataset(subset, transform, ["fungal"])
+            resized = CorneaDataset(subset, transform, ["fungal"], resized_images=cache)
+            for seed in (7, 42):
+                with torch.random.fork_rng(devices=[]):
+                    torch.random.default_generator.manual_seed(seed)
+                    expected = tuple(disk[index] for index in range(len(disk)))
+                    torch.random.default_generator.manual_seed(seed)
+                    actual = tuple(resized[index] for index in range(len(resized)))
+                for original, cached in zip(expected, actual, strict=True):
+                    for left, right in zip(original, cached, strict=True):
+                        torch.testing.assert_close(left, right, rtol=0, atol=0)
 
     def test_exact_image_duplicates_link_patient_groups_before_splitting(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -315,6 +349,30 @@ class TrainingTests(unittest.TestCase):
                 self.assertEqual(set(dtypes), {torch.float32})
                 self.assertEqual(model.weight.dtype, torch.float32)
                 self.assertEqual(trainer.scaler.is_enabled(), precision == "fp16")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA GPU required")
+    def test_compiled_training_keeps_short_batch_validation_and_checkpoints_eager(self):
+        with tempfile.TemporaryDirectory() as directory, patch("cornea.training.trainer.torch.compile") as compile_model:
+            model = nn.Sequential(nn.Conv2d(3, 4, 3), nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(4, 3))
+            loader = DataLoader(TensorDataset(torch.rand(3, 3, 8, 8), torch.ones(3, 3)), batch_size=2)
+            compiled_batches = []
+
+            def compiled_forward(batch):
+                compiled_batches.append((len(batch), batch.is_contiguous(memory_format=torch.channels_last)))
+                return model(batch)
+
+            compile_model.return_value = compiled_forward
+            config = TrainerConfig(output_dir=Path(directory), compile_model=True, channels_last=True,
+                                   fused_adamw=True, precision="fp16")
+            trainer = Trainer(model, config, loader, loader)
+            trainer._run_epoch(loader, training=True)
+            _, _, probabilities = trainer._run_epoch(loader)
+            trainer.checkpoints.save({})
+            saved = torch.load(trainer.checkpoint_path, weights_only=True)
+            self.assertEqual(saved["model_state_dict"].keys(), model.state_dict().keys())
+            compile_model.assert_called_once_with(model, dynamic=False)
+            self.assertEqual(compiled_batches, [(2, True)])
+            self.assertEqual(probabilities.shape, (3, 3))
 
     def test_validation_schedule_and_checkpoint(self):
         for epochs, interval, selection, expected in (

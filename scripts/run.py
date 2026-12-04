@@ -15,6 +15,7 @@ from cornea.preprocessing.cohort import (
     deduplicate_images,
     process_data,
 )
+from cornea.preprocessing.dataset import cache_resized_images
 from cornea.preprocessing.image_preparation import (
     CORNEA_BOX_COLUMNS,
     attach_cornea_boxes,
@@ -76,12 +77,17 @@ def main(config_path=None):
             lambda path: str(Path(path).relative_to(config.trainer.output_dir.resolve()))
         )
     manifest.to_csv(config.trainer.output_dir / "manifest.csv", index=False)
-    results = [
-        result
-        for backbone in config.model.backbones
-        for freeze in config.model.freeze_backbone
-        for result in run_backbone(config, frame, backbone, freeze)
-    ]
+    with tempfile.TemporaryDirectory(prefix="resize_cache_", dir=output) as cache_directory:
+        resized_images = None
+        if config.trainer.cache_resized_images:
+            resized_images = Path(cache_directory) / "images.npy"
+            cache_resized_images(frame, config.transforms, labels, resized_images)
+        results = [
+            result
+            for backbone in config.model.backbones
+            for freeze in config.model.freeze_backbone
+            for result in run_backbone(config, frame, backbone, freeze, resized_images=resized_images)
+        ]
     write_sweep_report(config, frame, results)
     if config.trainer.embeddings:
         from cornea.benchmark.embedding_analysis import project_embeddings

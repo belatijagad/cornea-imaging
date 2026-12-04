@@ -8,7 +8,11 @@ import torch
 from torch import nn
 
 from cornea.modeling.classifier import CorneaClassifier
-from cornea.training.checkpoints import CheckpointStore, load_checkpoint
+from cornea.training.checkpoints import (
+    CheckpointStore,
+    FrozenFeatureCache,
+    load_checkpoint,
+)
 
 
 def make_model(frozen=True):
@@ -18,6 +22,28 @@ def make_model(frozen=True):
 
 
 class CheckpointTests(unittest.TestCase):
+    def test_frozen_feature_cache_reuses_only_matching_batches_and_weights(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first = make_model().eval().backbone
+            second = make_model().eval().backbone
+            second.load_state_dict(first.state_dict())
+            inputs = torch.randn(3, 4)
+            device = torch.device("cpu")
+            original = FrozenFeatureCache(first, directory, device, torch.contiguous_format)
+            replay = FrozenFeatureCache(second, directory, device, torch.contiguous_format)
+            features = original.features(inputs)
+            with patch.object(second, "forward", wraps=second.forward) as forward:
+                torch.testing.assert_close(replay.features(inputs), features, rtol=0, atol=0)
+                forward.assert_not_called()
+                changed = inputs.flip(0)
+                torch.testing.assert_close(replay.features(changed), second(changed))
+                self.assertEqual(forward.call_count, 2)
+                with torch.no_grad():
+                    second[0].bias.add_(1)
+                updated = FrozenFeatureCache(second, directory, device, torch.contiguous_format)
+                self.assertFalse(torch.equal(updated.features(inputs), features))
+                self.assertEqual(forward.call_count, 3)
+
     def test_shared_backbone_and_relocated_roundtrip(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "sweep"

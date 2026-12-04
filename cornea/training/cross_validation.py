@@ -14,9 +14,9 @@ from .trainer import Trainer, TrainerConfig
 def seed_everything(seed):
     random.seed(seed)
     np.random.seed(seed)
-    torch.manual_seed(seed)
+    torch.random.default_generator.manual_seed(seed)
     if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+        torch.cuda.manual_seed(seed)
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
@@ -27,7 +27,7 @@ def seed_worker(_worker_id):
     np.random.seed(seed)
 
 
-def run_backbone(config, frame, backbone, freeze_backbone):
+def run_backbone(config, frame, backbone, freeze_backbone, *, resized_images=None):
     mode = MODE_NAMES[freeze_backbone].lower()
     output_dir = config.trainer.output_dir
     plots = output_dir / "plots" / "training" / backbone / mode
@@ -43,8 +43,10 @@ def run_backbone(config, frame, backbone, freeze_backbone):
         loaders = []
         for part, training in [(train_df, True), (val_df, False)]:
             loaders.append(DataLoader(
-                CorneaDataset(part, make_transforms(config.transforms, training), config.data.labels),
+                CorneaDataset(part, make_transforms(config.transforms, training), config.data.labels,
+                              resized_images=resized_images),
                 batch_size=config.trainer.batch_size, shuffle=training, num_workers=config.trainer.num_workers,
+                persistent_workers=config.trainer.persistent_workers and config.trainer.num_workers > 0,
                 pin_memory=torch.cuda.is_available(), worker_init_fn=seed_worker,
                 generator=torch.Generator().manual_seed(config.trainer.seed + fold),
             ))
@@ -59,6 +61,10 @@ def run_backbone(config, frame, backbone, freeze_backbone):
             weight_decay=config.trainer.weight_decay, threshold=config.trainer.threshold,
             checkpoint_selection=config.trainer.checkpoint_selection,
             evaluation=evaluation,
+            channels_last=config.trainer.channels_last,
+            fused_adamw=config.trainer.fused_adamw,
+            compile_model=backbone in config.trainer.compile_backbones,
+            frozen_feature_cache_dir=config.trainer.frozen_feature_cache_dir,
             output_dir=output_dir / "folds" / backbone / mode / f"fold_{fold + 1}",
             backbone_dir=output_dir / "folds" / "backbones",
         )

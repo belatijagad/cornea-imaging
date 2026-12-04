@@ -18,6 +18,12 @@ trainer:
   test_size: null
   batch_size: 16
   num_workers: 0
+  cache_resized_images: true
+  persistent_workers: false
+  channels_last: false
+  fused_adamw: false
+  compile_backbones: []
+  frozen_feature_cache_dir: null
 
 data:
   data_root: data/cornea-slit

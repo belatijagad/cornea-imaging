@@ -1,4 +1,4 @@
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -34,6 +34,12 @@ class TrainingConfig:
     embeddings: bool = False
     checkpoint_selection: CheckpointSelection = "best"
     test_size: float | None = None
+    cache_resized_images: bool = True
+    persistent_workers: bool = False
+    channels_last: bool = False
+    fused_adamw: bool = False
+    compile_backbones: list[str] = field(default_factory=list)
+    frozen_feature_cache_dir: Path | None = None
 
     def __post_init__(self):
         if self.test_size is not None:
@@ -79,6 +85,8 @@ class ExperimentConfig:
     def save(self, path):
         values = asdict(self)
         values["trainer"]["output_dir"] = str(self.trainer.output_dir)
+        if self.trainer.frozen_feature_cache_dir is not None:
+            values["trainer"]["frozen_feature_cache_dir"] = str(self.trainer.frozen_feature_cache_dir)
         for key in _DATA_PATHS:
             if values["data"][key] is not None:
                 values["data"][key] = str(values["data"][key])
@@ -110,6 +118,8 @@ def load_config(path=None):
         if data.get(key) is not None:
             data[key] = Path(data[key])
     trainer["output_dir"] = Path(trainer["output_dir"])
+    if trainer.get("frozen_feature_cache_dir") is not None:
+        trainer["frozen_feature_cache_dir"] = Path(trainer["frozen_feature_cache_dir"])
     transforms["augment"] = AugmentConfig(**augment)
     model = values["model"]
     if isinstance(model["freeze_backbone"], bool):

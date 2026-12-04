@@ -1,7 +1,6 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 import torch
 from torch import nn
@@ -9,8 +8,9 @@ from torch.optim import AdamW
 from tqdm.auto import tqdm
 
 from cornea.config import CheckpointSelection, Precision
+from cornea.modeling.classifier import CorneaClassifier
 
-from .checkpoints import CheckpointStore, load_checkpoint
+from .checkpoints import CheckpointStore, FrozenFeatureCache, load_checkpoint
 from .metrics import classification_metrics
 from .visualization import plot_specificity
 
@@ -29,6 +29,10 @@ class TrainerConfig:
     backbone_dir: Path | None = None
     checkpoint_selection: CheckpointSelection = "best"
     evaluation: str = "val"
+    channels_last: bool = False
+    fused_adamw: bool = False
+    compile_model: bool = False
+    frozen_feature_cache_dir: Path | None = None
 
 
 class Trainer:
@@ -39,7 +43,17 @@ class Trainer:
             raise ValueError("bf16 precision is not supported by this CUDA device; use fp16")
         self.amp_enabled = self.precision != "fp32"
         self.amp_dtype = torch.bfloat16 if self.precision == "bf16" else torch.float16
-        self.model = model.to(self.device)
+        cuda = self.device.type == "cuda"
+        self.layout = torch.channels_last if cuda and config.channels_last else torch.contiguous_format
+        self.model = model.to(self.device, memory_format=self.layout)
+        self.feature_cache = None
+        if config.frozen_feature_cache_dir is not None and isinstance(model, CorneaClassifier) and model.freeze_backbone:
+            self.feature_cache = FrozenFeatureCache(model.backbone, config.frozen_feature_cache_dir,
+                                                    self.device, self.layout)
+        self.compiled_model = (
+            torch.compile(self.model, dynamic=False)
+            if cuda and config.compile_model and self.feature_cache is None else None
+        )
         self.config = config
         self.train_dataloader = train_dataloader
         self.val_dataloader = val_dataloader
@@ -51,38 +65,48 @@ class Trainer:
         self.optimizer = AdamW(
             (p for p in model.parameters() if p.requires_grad),
             lr=config.learning_rate, weight_decay=config.weight_decay,
+            fused=True if cuda and config.fused_adamw else None,
         )
         self.scaler = torch.amp.GradScaler("cuda", enabled=self.precision == "fp16")
         print(f"Device: {self.device} | Precision: {self.precision} (requested: {config.precision})")
 
     def _run_epoch(self, loader, training=False, description="Val"):
         self.model.train(training)
-        total_loss, seen = 0.0, 0
-        targets_list, probabilities_list = [], []
-        progress = tqdm(loader, desc=description, leave=False)
+        losses, sizes, targets_list, probabilities_list = [], [], [], []
         use_amp = self.amp_enabled and training
-        for images, targets in progress:
-            images, targets = images.to(self.device), targets.to(self.device)
-            if training:
-                self.optimizer.zero_grad(set_to_none=True)
-            with torch.set_grad_enabled(training):
+        asynchronous = self.device.type == "cuda"
+        batch_size = getattr(loader, "batch_size", None)
+        with torch.enable_grad() if training else torch.inference_mode():
+            for images, targets in tqdm(loader, desc=description, leave=False):
+                sizes.append(len(images))
+                if training:
+                    self.optimizer.zero_grad(set_to_none=True)
+                else:
+                    targets_list.append(targets)
+                targets = targets.to(self.device, non_blocking=asynchronous)
                 with torch.autocast(device_type=self.device.type, dtype=self.amp_dtype,
                                     enabled=use_amp):
-                    logits = self.model(images)
+                    if self.feature_cache is not None:
+                        logits = self.model.classifier(self.feature_cache.features(images))
+                    else:
+                        forward = (self.compiled_model
+                                   if training and self.compiled_model is not None and len(images) == batch_size
+                                   else self.model)
+                        layout = self.layout if images.ndim == 4 else torch.contiguous_format
+                        logits = forward(images.to(self.device, non_blocking=asynchronous, memory_format=layout))
                     loss = self.criterion(logits, targets)
                 if training:
                     self.scaler.scale(loss).backward()
                     self.scaler.step(self.optimizer)
                     self.scaler.update()
-            seen += images.size(0)
-            total_loss += loss.item() * images.size(0)
-            progress.set_postfix(loss=f"{total_loss / seen:.4f}")
-            if not training:
-                targets_list.append(targets.cpu().numpy())
-                probabilities_list.append(logits.detach().float().sigmoid().cpu().numpy())
+                losses.append(loss.detach())
+                if not training:
+                    probabilities_list.append(logits.float().sigmoid())
+        total_loss = sum(value * size for value, size in zip(torch.stack(losses).cpu().tolist(), sizes, strict=True))
+        average_loss = total_loss / sum(sizes)
         if training:
-            return total_loss / seen
-        return total_loss / seen, np.concatenate(targets_list), np.concatenate(probabilities_list)
+            return average_loss
+        return average_loss, torch.cat(targets_list).cpu().numpy(), torch.cat(probabilities_list).cpu().numpy()
 
     def train(self, *, specificity_path=None):
         best_loss = float("inf")

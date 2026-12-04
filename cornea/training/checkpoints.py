@@ -4,6 +4,7 @@ import tempfile
 from pathlib import Path
 
 import torch
+import torchvision
 
 
 def checkpoint_path(run: str | Path, backbone: str, mode: str, fold: int) -> Path:
@@ -39,6 +40,41 @@ def _atomic_save(payload, path):
     finally:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
+
+
+class FrozenFeatureCache:
+    def __init__(self, backbone, directory, device, layout):
+        self.backbone = backbone
+        self.device = device
+        self.layout = layout
+        properties = torch.cuda.get_device_properties(device) if device.type == "cuda" else None
+        environment = (
+            type(backbone).__module__, type(backbone).__qualname__,
+            torch.__version__, torchvision.__version__, torch.version.cuda,
+            (properties.name, properties.major, properties.minor) if properties else torch.get_num_threads(),
+            device.type, layout, torch.get_float32_matmul_precision(),
+            torch.backends.cudnn.version(), torch.backends.cudnn.deterministic, torch.backends.cudnn.benchmark,
+            torch.backends.cudnn.allow_tf32, torch.backends.cuda.matmul.allow_tf32,
+            torch.are_deterministic_algorithms_enabled(), torch.backends.mkldnn.enabled,
+        )
+        identity = hashlib.sha256(repr(environment).encode())
+        identity.update(_state_digest(backbone.state_dict()).encode())
+        self.directory = Path(directory) / identity.hexdigest()
+
+    def features(self, images):
+        autocast = torch.is_autocast_enabled(self.device.type)
+        key = (images.shape, images.dtype, torch.get_autocast_dtype(self.device.type) if autocast else None,
+               torch.is_inference_mode_enabled())
+        digest = hashlib.sha256(repr(key).encode())
+        digest.update(images.detach().cpu().contiguous().view(torch.uint8).numpy())
+        path = self.directory / f"{digest.hexdigest()}.pt"
+        if path.is_file():
+            return torch.load(path, map_location="cpu", weights_only=True).to(self.device, non_blocking=True)
+        layout = self.layout if images.ndim == 4 else torch.contiguous_format
+        with torch.no_grad():
+            features = self.backbone(images.to(self.device, non_blocking=True, memory_format=layout))
+        _atomic_save(features.cpu(), path)
+        return features
 
 
 class CheckpointStore:
