@@ -1,4 +1,5 @@
 import tempfile
+from argparse import ArgumentParser
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -8,7 +9,12 @@ import pandas as pd
 from cornea.benchmark.reports import write_sweep_report
 from cornea.config import load_config
 from cornea.plot_style import MODE_NAMES
-from cornea.preprocessing.cohort import assign_folds, deduplicate_images, process_data
+from cornea.preprocessing.cohort import (
+    assign_folds,
+    assign_train_test,
+    deduplicate_images,
+    process_data,
+)
 from cornea.preprocessing.image_preparation import (
     CORNEA_BOX_COLUMNS,
     attach_cornea_boxes,
@@ -25,8 +31,8 @@ def create_sweep_directory(output_root):
     return Path(tempfile.mkdtemp(prefix=f"sweep_{timestamp}_", dir=output_root))
 
 
-def main():
-    config = load_config()
+def main(config_path=None):
+    config = load_config(config_path)
     seed_everything(config.trainer.seed)
     frame = process_data(
         config.data.data_root, config.data.labels_csv, config.data.labels,
@@ -45,7 +51,10 @@ def main():
     elif cache is not None:
         source = "preprocessed"
         frame = attach_preprocessed_images(frame, cache, config.data.data_root)
-    frame = assign_folds(frame, config.data.labels, config.trainer.folds, config.trainer.seed)
+    if config.trainer.test_size is None:
+        frame = assign_folds(frame, labels, config.trainer.folds, config.trainer.seed)
+    else:
+        frame = assign_train_test(frame, labels, config.trainer.test_size, config.trainer.seed)
     config.trainer.output_dir = create_sweep_directory(config.trainer.output_dir)
     output = config.trainer.output_dir
     print(f"Sweep output: {config.trainer.output_dir.resolve()}")
@@ -86,4 +95,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = ArgumentParser()
+    parser.add_argument("--config", type=Path)
+    main(parser.parse_args().config)

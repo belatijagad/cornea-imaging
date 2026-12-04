@@ -28,6 +28,7 @@ class TrainerConfig:
     precision: Precision = "fp16"
     backbone_dir: Path | None = None
     checkpoint_selection: CheckpointSelection = "best"
+    evaluation: str = "val"
 
 
 class Trainer:
@@ -91,6 +92,7 @@ class Trainer:
         labels = list(self.val_dataloader.dataset.label_col)
         threshold = self.config.threshold
         use_best = self.config.checkpoint_selection == "best"
+        evaluation = self.config.evaluation
         for epoch in range(1, self.config.epochs + 1):
             train_loss = self._run_epoch(
                 self.train_dataloader, training=True, description=f"Train {epoch}/{self.config.epochs}"
@@ -98,28 +100,28 @@ class Trainer:
             val_loss = None
             save = False
             row = {"epoch": epoch, "train_loss": train_loss,
-                   **{f"val_macro_{name}": None for name in METRIC_COLUMNS}}
+                   **{f"{evaluation}_macro_{name}": None for name in METRIC_COLUMNS}}
             if epoch == self.config.epochs or (use_best and epoch % self.config.validation_interval == 0):
-                val_loss, targets, probabilities = self._run_epoch(self.val_dataloader)
+                val_loss, targets, probabilities = self._run_epoch(self.val_dataloader, description=evaluation.title())
                 decisions = (probabilities >= threshold).astype(int)
                 metrics, _ = classification_metrics(targets, probabilities, labels, decisions=decisions)
                 validation_metrics.append(metrics.assign(
-                    epoch=epoch, val_loss=val_loss, threshold=threshold,
+                    epoch=epoch, threshold=threshold, **{f"{evaluation}_loss": val_loss},
                 ))
-                row.update({f"val_macro_{name}": metrics[name].mean() for name in METRIC_COLUMNS})
+                row.update({f"{evaluation}_macro_{name}": metrics[name].mean() for name in METRIC_COLUMNS})
                 save = val_loss < best_loss if use_best else True
-            row["val_loss"] = val_loss
+            row[f"{evaluation}_loss"] = val_loss
             history.append(row)
             tqdm.write(
                 f"Epoch {epoch:02d}/{self.config.epochs} | train loss: {train_loss:.4f}"
-                + (f" | val loss: {val_loss:.4f}" if val_loss is not None else "")
-                + (f" | specificity: {row['val_macro_specificity']:.4f}" if val_loss is not None else "")
+                + (f" | {evaluation} loss: {val_loss:.4f}" if val_loss is not None else "")
+                + (f" | specificity: {row[f'{evaluation}_macro_specificity']:.4f}" if val_loss is not None else "")
                 + (" | saved" if save else "")
             )
             if save:
                 best_loss = val_loss
                 self.checkpoints.save({
-                    "epoch": epoch, "val_loss": val_loss,
+                    "epoch": epoch, f"{evaluation}_loss": val_loss,
                     "labels": labels,
                     "threshold": threshold,
                     "backbone": getattr(self.model, "backbone_name", None),
@@ -129,7 +131,8 @@ class Trainer:
                 selected = (epoch, val_loss, metrics, probabilities, decisions)
         pd.DataFrame(history).to_csv(self.output_dir / "history.csv", index=False)
         validation_metrics = pd.concat(validation_metrics, ignore_index=True)
-        validation_metrics.to_csv(self.output_dir / "validation_metrics.csv", index=False)
+        metrics_file = "test_metrics.csv" if evaluation == "test" else "validation_metrics.csv"
+        validation_metrics.to_csv(self.output_dir / metrics_file, index=False)
         plot_specificity(
             validation_metrics, specificity_path or self.output_dir / "specificity.png", threshold,
         )
@@ -139,14 +142,16 @@ class Trainer:
 
     def eval(self):
         saved = load_checkpoint(self.model, self.checkpoint_path)
-        val_loss, targets, probabilities = self._run_epoch(self.val_dataloader)
+        val_loss, targets, probabilities = self._run_epoch(
+            self.val_dataloader, description=self.config.evaluation.title(),
+        )
         labels = saved["labels"]
         decisions = (probabilities >= saved["threshold"]).astype(int)
         metrics, _ = classification_metrics(targets, probabilities, labels, decisions=decisions)
         return self._evaluation_result(labels, saved["epoch"], val_loss, metrics, probabilities, decisions)
 
     def _evaluation_result(self, labels, epoch, val_loss, metrics, probabilities, decisions):
-        print(f"{self.config.checkpoint_selection.capitalize()} epoch: {epoch} | val loss: {val_loss:.4f}")
+        print(f"{self.config.checkpoint_selection.capitalize()} epoch: {epoch} | {self.config.evaluation} loss: {val_loss:.4f}")
         print(metrics.round(4).to_string(index=False))
         predictions = self.val_dataloader.dataset.frame[["image_path", *labels]].copy()
         for i, label in enumerate(labels):

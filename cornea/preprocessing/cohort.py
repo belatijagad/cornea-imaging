@@ -2,9 +2,10 @@ import re
 from collections import defaultdict
 from hashlib import sha256
 
+import numpy as np
 import pandas as pd
 from PIL import Image, ImageOps
-from sklearn.model_selection import StratifiedGroupKFold
+from sklearn.model_selection import GroupShuffleSplit, StratifiedGroupKFold
 
 
 def process_data(data_root, labels_csv, labels, folder_labels, image_extensions):
@@ -52,6 +53,27 @@ def assign_folds(frame, labels, n_splits=5, seed=42):
     if frame["fold"].nunique() != n_splits:
         raise ValueError(f"The cohort did not produce {n_splits} non-empty folds")
     frame["fold"] = frame["fold"].astype(int)
+    return frame
+
+
+def assign_train_test(frame, labels, test_size, seed):
+    frame = frame.reset_index(drop=True).copy()
+    strata = pd.get_dummies(frame[labels].astype(str).agg("".join, axis=1)).to_numpy(dtype=int)
+    totals = strata.sum(axis=0)
+    expected = totals * test_size
+    splitter = GroupShuffleSplit(n_splits=128, test_size=test_size, random_state=seed)
+    best_score = np.inf
+    for _, test_indices in splitter.split(frame, groups=frame["patient_id"]):
+        counts = strata[test_indices].sum(axis=0)
+        size_error = abs(len(test_indices) / len(frame) - test_size)
+        balance_error = np.mean(np.abs(counts - expected) / totals)
+        score = size_error + balance_error
+        if score < best_score:
+            best_score = score
+            best_indices = test_indices
+    frame["split"] = "train"
+    frame["fold"] = -1
+    frame.loc[best_indices, ["split", "fold"]] = ["test", 0]
     return frame
 
 

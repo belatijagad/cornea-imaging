@@ -31,11 +31,15 @@ def run_backbone(config, frame, backbone, freeze_backbone):
     mode = MODE_NAMES[freeze_backbone].lower()
     output_dir = config.trainer.output_dir
     plots = output_dir / "plots" / "training" / backbone / mode
-    for fold in range(config.trainer.folds):
+    holdout = config.trainer.test_size is not None
+    fold_count = 1 if holdout else config.trainer.folds
+    for fold in range(fold_count):
         seed_everything(config.trainer.seed + fold)
         train_df = frame[frame["fold"] != fold]
         val_df = frame[frame["fold"] == fold]
-        print(f"{backbone} ({mode}) | Fold {fold + 1}/{config.trainer.folds} | train: {len(train_df)} | val: {len(val_df)}")
+        stage = "Train/test split" if holdout else f"Fold {fold + 1}/{fold_count}"
+        evaluation = "test" if holdout else "val"
+        print(f"{backbone} ({mode}) | {stage} | train: {len(train_df)} | {evaluation}: {len(val_df)}")
         loaders = []
         for part, training in [(train_df, True), (val_df, False)]:
             loaders.append(DataLoader(
@@ -54,6 +58,7 @@ def run_backbone(config, frame, backbone, freeze_backbone):
             precision=config.trainer.precision,
             weight_decay=config.trainer.weight_decay, threshold=config.trainer.threshold,
             checkpoint_selection=config.trainer.checkpoint_selection,
+            evaluation=evaluation,
             output_dir=output_dir / "folds" / backbone / mode / f"fold_{fold + 1}",
             backbone_dir=output_dir / "folds" / "backbones",
         )

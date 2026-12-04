@@ -33,6 +33,14 @@ class TrainingConfig:
     precision: Precision = "fp16"
     embeddings: bool = False
     checkpoint_selection: CheckpointSelection = "best"
+    test_size: float | None = None
+
+    def __post_init__(self):
+        if self.test_size is not None:
+            if not 0 < self.test_size < 1:
+                raise ValueError("trainer.test_size must be a fraction between 0 and 1")
+            if self.checkpoint_selection != "final":
+                raise ValueError("A train/test split requires trainer.checkpoint_selection: final")
 
 
 @dataclass

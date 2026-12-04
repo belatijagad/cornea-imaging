@@ -16,6 +16,31 @@ def grad_cam(model, image, target, layer):
 
 
 @torch.enable_grad()
+def grad_cam_plus_plus(model, image, target, layer):
+    inputs = image.detach().unsqueeze(0).requires_grad_()
+    captured = []
+    handle = layer.register_forward_hook(lambda _module, _inputs, output: captured.append(output))
+    try:
+        score = model(inputs)[0, target]
+    finally:
+        handle.remove()
+    activations, = captured
+    gradients, = torch.autograd.grad(score, activations)
+    activations = activations.detach().float()
+    gradients = gradients.detach().float()
+
+    squared = gradients.square()
+    activation_sum = activations.sum(dim=(-2, -1), keepdim=True)
+    denominator = 2 * squared + activation_sum * squared * gradients + 1e-6
+    positive = gradients > 0
+    coefficients = squared.masked_fill(~positive, 0) / denominator.masked_fill(~positive, 1)
+    weights = (coefficients * gradients.clamp_min(0)).sum(dim=(-2, -1), keepdim=True)
+    activation_map = (activations * weights).sum(dim=1, keepdim=True).clamp_min(0)
+    heatmap = LayerAttribution.interpolate(activation_map, image.shape[-2:], interpolate_mode="bilinear")[0, 0]
+    return heatmap / heatmap.amax().clamp_min(torch.finfo(heatmap.dtype).tiny)
+
+
+@torch.enable_grad()
 def integrated_gradients(model, image, baseline, target, *, steps=64, batch_size=4):
     if steps < 1 or batch_size < 1:
         raise ValueError("steps and batch_size must be positive")

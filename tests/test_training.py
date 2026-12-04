@@ -19,7 +19,11 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from cornea.config import load_config
 from cornea.modeling.classifier import BACKBONES, CorneaClassifier, create_backbone
-from cornea.preprocessing.cohort import assign_folds, deduplicate_images
+from cornea.preprocessing.cohort import (
+    assign_folds,
+    assign_train_test,
+    deduplicate_images,
+)
 from cornea.training.metrics import classification_metrics
 from cornea.training.trainer import Trainer, TrainerConfig
 from scripts.run import create_sweep_directory, main
@@ -47,6 +51,18 @@ class TrainingTests(unittest.TestCase):
         metrics, _ = classification_metrics(targets, probabilities, LABELS)
         np.testing.assert_allclose(metrics.sensitivity, [.5, 1, np.nan], equal_nan=True)
         np.testing.assert_allclose(metrics.specificity, [.5, 1, .75])
+
+    def test_patient_train_test_split(self):
+        frame = pd.DataFrame([
+            {"patient_id": f"patient_{patient}", **dict(zip(LABELS, targets, strict=True))}
+            for patient in range(10)
+            for targets in FOLDER_LABELS.values()
+        ])
+        assigned = assign_train_test(frame, LABELS, .2, 42)
+        pd.testing.assert_frame_equal(assigned, assign_train_test(frame, LABELS, .2, 42))
+        self.assertEqual(assigned.groupby("patient_id")["split"].nunique().max(), 1)
+        self.assertEqual(assigned.groupby("split").size().to_dict(), {"train": 32, "test": 8})
+        self.assertTrue(assigned["split"].eq("test").equals(assigned["fold"].eq(0)))
 
     def test_binary_metrics_use_the_positive_class(self):
         targets = np.array([[0], [0], [1], [1]])

@@ -14,7 +14,7 @@ def plot_saliency(image, maps, transforms, output, case, *, index, backbone, mod
     with Image.open(case["image_path"]) as original:
         original_rgb = ImageOps.exif_transpose(original).convert("RGB")
     model_rgb = (image * std + mean).clamp(0, 1).permute(1, 2, 0).cpu().numpy()
-    titles = {"gradcam": "Grad-CAM", "ig": "Integrated Gradients", "shap": "Patch SHAP"}
+    titles = {"gradcam": "Grad-CAM", "gradcampp": "Grad-CAM++", "ig": "Integrated Gradients", "shap": "Patch SHAP"}
     labels = {"viral_other": "Viral / Other"}
     labels.update({label: label.replace("_", " ").title() for label in case["probabilities"] if label not in labels})
     label = case["label"]
@@ -53,15 +53,17 @@ def plot_saliency(image, maps, transforms, output, case, *, index, backbone, mod
         for (heading, value), y in zip(rows, (0.65, 0.45, 0.25), strict=True):
             summary_ax.text(0, y, heading, fontsize=8, va="top", color=INK)
             summary_ax.text(0, y - 0.075, value, fontsize=11, va="top", color=INK)
-        summary_ax.text(0, 0.01, f"{model_name} ({mode}), fold {case['fold']}", fontsize=8, color=INK)
+        partition = "test split" if case.get("split") == "test" else f"fold {case['fold']}"
+        summary_ax.text(0, 0.01, f"{model_name} ({mode}), {partition}", fontsize=8, color=INK)
 
+        maps_grid = grid[1, :].subgridspec(1, max(3, len(maps)), wspace=0.20)
         for column, (method, attribution) in enumerate(maps.items()):
-            ax = fig.add_subplot(grid[1, column])
+            ax = fig.add_subplot(maps_grid[0, column])
             ax.set_axis_off()
             ax.set_anchor("N")
             ax.imshow(model_rgb)
             ax.set_title(titles[method], loc="left", fontsize=11)
-            if method == "gradcam":
+            if method in {"gradcam", "gradcampp"}:
                 display_map = attribution.numpy()
                 if not display_map.any():
                     ax.text(0.5, -0.10, "No positive activation", ha="center", fontsize=8, transform=ax.transAxes)

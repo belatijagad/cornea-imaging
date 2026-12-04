@@ -18,7 +18,7 @@ from cornea.plot_style import (
 
 
 @plt.rc_context(STYLE)
-def plot_experiment_comparison(metrics, output_path, threshold=0.5):
+def plot_experiment_comparison(metrics, output_path, threshold=0.5, *, holdout=False):
     titles = {"specificity": "Specificity", "sensitivity": "Sensitivity", "auroc": "AUROC"}
     names = list(titles)
     folds = metrics.groupby(["backbone", "freeze_backbone", "fold"])[names].mean()
@@ -28,8 +28,8 @@ def plot_experiment_comparison(metrics, output_path, threshold=0.5):
     lower_bound = (means - stds.fillna(0)).min().min()
     lower_limit = np.clip(np.floor((lower_bound - .02) * 10) / 10, 0, .65) if pd.notna(lower_bound) else 0
     modes = means.index.get_level_values("freeze_backbone")
-    fig, axes = figure_grid(1, len(titles), (4.3, max(3.8, .42 * len(order) + 1.8)),
-                        "Cross-validation performance", sharey=True)
+    title = "Held-out test performance" if holdout else "Cross-validation performance"
+    fig, axes = figure_grid(1, len(titles), (4.3, max(3.8, .42 * len(order) + 1.8)), title, sharey=True)
     positions = np.arange(len(order))
     for freeze, color, marker, offset in [(True, TEAL, "o", -.14), (False, TERRACOTTA, "D", .14)]:
         if freeze not in modes:
@@ -38,7 +38,7 @@ def plot_experiment_comparison(metrics, output_path, threshold=0.5):
         spreads = stds.xs(freeze, level="freeze_backbone").reindex(order)
         for ax, name in zip(axes.flat, names, strict=True):
             ax.errorbar(
-                centers[name].to_numpy(), positions + offset, xerr=spreads[name].to_numpy(),
+                centers[name].to_numpy(), positions + offset, xerr=None if holdout else spreads[name].to_numpy(),
                 fmt=marker, color=color, capsize=3, label=MODE_NAMES[freeze],
             )
     axes[0, 0].set(yticks=positions, yticklabels=order, ylim=(len(order) - .5, -.5))

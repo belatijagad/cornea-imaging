@@ -27,10 +27,11 @@ def write_sweep_report(config, frame, results):
     fold_metrics, fold_predictions = zip(*results, strict=True)
     metrics = pd.concat(fold_metrics, ignore_index=True)
     predictions = pd.concat(fold_predictions, ignore_index=True)
-    metrics.to_csv(output / "fold_metrics.csv", index=False)
-    predictions.to_csv(output / "out_of_fold_predictions.csv", index=False)
+    holdout = config.trainer.test_size is not None
+    metrics.to_csv(output / ("test_metrics.csv" if holdout else "fold_metrics.csv"), index=False)
+    predictions.to_csv(output / ("test_predictions.csv" if holdout else "out_of_fold_predictions.csv"), index=False)
     majority_labels = []
-    for fold in range(config.trainer.folds):
+    for fold in range(1 if holdout else config.trainer.folds):
         label_sets, counts = np.unique(frame.loc[frame["fold"] != fold, labels].to_numpy(),
                                        axis=0, return_counts=True)
         majority_labels.append(label_sets[counts.argmax()])
@@ -53,23 +54,28 @@ def write_sweep_report(config, frame, results):
             "majority_baseline_accuracy": accuracy_score(targets, baseline),
         })
     pd.DataFrame(pooled).to_csv(output / "pooled_metrics.csv", index=False)
-    summary = metrics.drop(columns=["fold", "positives"]).groupby(
-        ["backbone", "freeze_backbone", "label"]
-    ).agg(["mean", "std"])
-    summary.columns = [f"{metric}_{stat}" for metric, stat in summary.columns]
-    summary = summary.reset_index()
+    if holdout:
+        summary = metrics.drop(columns="fold")
+    else:
+        summary = metrics.drop(columns=["fold", "positives"]).groupby(
+            ["backbone", "freeze_backbone", "label"]
+        ).agg(["mean", "std"])
+        summary.columns = [f"{metric}_{stat}" for metric, stat in summary.columns]
+        summary = summary.reset_index()
     summary.to_csv(output / "summary.csv", index=False)
     print(summary.round(4).to_string(index=False))
-    plot_sweep(metrics, predictions, config.data.labels, output / "plots", config.trainer.threshold)
+    plot_sweep(metrics, predictions, labels, output / "plots", config.trainer.threshold, holdout=holdout)
 
 
 def regenerate_plots(run):
     run = Path(run)
     config = load_config(run / "config.yml")
     output = run / "plots"
+    holdout = config.trainer.test_size is not None
     plot_sweep(
-        pd.read_csv(run / "fold_metrics.csv"), pd.read_csv(run / "out_of_fold_predictions.csv"),
-        config.data.labels, output, config.trainer.threshold,
+        pd.read_csv(run / ("test_metrics.csv" if holdout else "fold_metrics.csv")),
+        pd.read_csv(run / ("test_predictions.csv" if holdout else "out_of_fold_predictions.csv")),
+        config.data.labels, output, config.trainer.threshold, holdout=holdout,
     )
     return output
 
@@ -105,7 +111,13 @@ def summarize_multiclass(run):
     manifest = load_manifest(run, config)
     if manifest.groupby("patient_id")["fold"].nunique().gt(1).any():
         raise ValueError("Multiclass evaluation requires patient groups confined to one fold")
-    predictions = pd.read_csv(run / "out_of_fold_predictions.csv")
+    holdout = config.trainer.test_size is not None
+    predictions_file = "test_predictions.csv" if holdout else "out_of_fold_predictions.csv"
+    if holdout:
+        training_targets = manifest.loc[manifest["split"].eq("train"), labels]
+        training_counts = training_targets.loc[training_targets.sum(axis=1).eq(1)].sum()
+        manifest = manifest.loc[manifest["split"].eq("test")]
+    predictions = pd.read_csv(run / predictions_file)
     groups = predictions.groupby(["backbone", "freeze_backbone"], sort=False)
     output = run / "multiclass"
     for (backbone, freeze), frame in groups:
@@ -128,22 +140,29 @@ def summarize_multiclass(run):
         classes = range(len(labels))
         destination.mkdir(parents=True, exist_ok=True)
         cases.assign(true_class=names[actual], predicted_class=names[predicted]).to_csv(
-            destination / "out_of_fold_predictions.csv", index=False,
+            destination / predictions_file, index=False,
         )
         fold_metrics = []
         for fold, positions in cases.groupby("fold").indices.items():
             metrics = _classification_metrics(actual[positions], predicted[positions], targets[positions], scores[positions], classes)
             fold_metrics.append({"fold": int(fold), "images": len(positions), **metrics})
         fold_metrics = pd.DataFrame(fold_metrics)
-        fold_metrics.to_csv(destination / "fold_metrics.csv", index=False)
-        fold_metrics.drop(columns=["fold", "images"]).agg(["mean", "std"]).to_csv(destination / "summary.csv")
+        fold_metrics.to_csv(destination / ("test_metrics.csv" if holdout else "fold_metrics.csv"), index=False)
+        scores_by_fold = fold_metrics.drop(columns=["fold", "images"])
+        summary = scores_by_fold if holdout else scores_by_fold.agg(["mean", "std"])
+        summary.to_csv(destination / "summary.csv", index=not holdout)
         write_classification_report(actual, predicted, names, destination, f"{backbone} · {mode}")
+        if holdout:
+            baseline_accuracy = float(targets[:, training_counts.to_numpy().argmax()].mean()) if training_counts.sum() else None
+        else:
+            baseline_accuracy = float(np.bincount(actual).max() / len(cases))
         pooled = {
             "images": len(cases), **_classification_metrics(actual, predicted, targets, scores, classes),
-            "majority_baseline_accuracy": float(np.bincount(actual).max() / len(cases)),
+            "majority_baseline_accuracy": baseline_accuracy,
             "prediction_rule": "Argmax of sigmoid probabilities on single-label images.",
             "evaluation": (
-                "Pooled held-out predictions from patient-grouped folds. "
+                ("Predictions from one patient-grouped test split. " if holdout
+                 else "Pooled held-out predictions from patient-grouped folds. ")
                 + ("Checkpoints saved at the final epoch." if config.trainer.checkpoint_selection == "final"
                    else "Checkpoints selected by validation loss.")
             ),

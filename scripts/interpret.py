@@ -1,3 +1,4 @@
+from argparse import ArgumentParser
 from pathlib import Path
 
 import torch
@@ -11,8 +12,8 @@ from cornea.preprocessing.dataset import CorneaDataset, make_transforms
 from cornea.training.checkpoints import checkpoint_path, load_checkpoint
 
 
-def main():
-    options = yaml.safe_load(DEFAULT_CONFIG.read_text())["interpret"]
+def main(config_path=None):
+    options = yaml.safe_load((DEFAULT_CONFIG if config_path is None else config_path).read_text())["interpret"]
     run = Path(options["run"])
     config = load_config(run / "config.yml")
     frame = load_manifest(run, config)
@@ -20,6 +21,10 @@ def main():
     if options["image"] is not None:
         path = str((config.data.data_root / options["image"]).resolve())
         index, = frame.index[frame["image_path"].eq(path)]
+    if index is None:
+        index = frame.index[frame["split"].eq("test")][0] if config.trainer.test_size is not None else 0
+    if config.trainer.test_size is not None and frame.iloc[index]["split"] != "test":
+        raise ValueError("Choose a test image from the run manifest")
 
     backbone = options["backbone"] or config.model.backbones[0]
     methods = options["methods"]
@@ -49,4 +54,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = ArgumentParser()
+    parser.add_argument("--config", type=Path)
+    main(parser.parse_args().config)

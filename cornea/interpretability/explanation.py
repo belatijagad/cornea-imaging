@@ -1,7 +1,7 @@
 import numpy as np
 import torch
 
-from .attribution import grad_cam, integrated_gradients, patch_shap
+from .attribution import grad_cam, grad_cam_plus_plus, integrated_gradients, patch_shap
 from .visualization import plot_saliency
 
 
@@ -27,6 +27,8 @@ def explain_prediction(config, dataset, index, model, output_dir, *, label=None,
     maps = {}
     if "gradcam" in methods:
         maps["gradcam"] = grad_cam(model, image, target, model.backbone.layer4[-1]).cpu()
+    if "gradcampp" in methods:
+        maps["gradcampp"] = grad_cam_plus_plus(model, image, target, model.backbone.layer4[-1]).cpu()
     if "ig" in methods:
         maps["ig"] = integrated_gradients(
             model, image, baseline, target, steps=steps, batch_size=batch_size,
@@ -40,6 +42,7 @@ def explain_prediction(config, dataset, index, model, output_dir, *, label=None,
         "image_path": row["image_path"],
         "input_type": "Masked image" if row.get("preprocessed_path") or dataset.cornea_boxes is not None else "Raw image",
         "fold": fold,
+        "split": row.get("split"),
         "label": label,
         "probabilities": dict(zip(labels, probabilities, strict=True)),
         "predicted_labels": [name for name, value in zip(labels, probabilities, strict=True)
