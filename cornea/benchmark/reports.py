@@ -13,10 +13,54 @@ from sklearn.metrics import (
 )
 
 from cornea.config import load_config
-from cornea.dataset import load_manifest
-from cornea.plots import plot_sweep
-from cornea.plots.confusion import plot_class_confusion_matrix
-from cornea.plots.style import MODE_NAMES
+from cornea.plot_style import MODE_NAMES
+from cornea.preprocessing.cohort import load_manifest
+from cornea.training.metrics import classification_metrics
+
+from .plots import plot_sweep
+from .plots.confusion import plot_class_confusion_matrix
+
+
+def write_sweep_report(config, frame, results):
+    output = config.trainer.output_dir
+    labels = config.data.labels
+    fold_metrics, fold_predictions = zip(*results, strict=True)
+    metrics = pd.concat(fold_metrics, ignore_index=True)
+    predictions = pd.concat(fold_predictions, ignore_index=True)
+    metrics.to_csv(output / "fold_metrics.csv", index=False)
+    predictions.to_csv(output / "out_of_fold_predictions.csv", index=False)
+    majority_labels = []
+    for fold in range(config.trainer.folds):
+        label_sets, counts = np.unique(frame.loc[frame["fold"] != fold, labels].to_numpy(),
+                                       axis=0, return_counts=True)
+        majority_labels.append(label_sets[counts.argmax()])
+    majority_by_fold = np.stack(majority_labels)
+    pooled = []
+    for (backbone, freeze), group in predictions.groupby(["backbone", "freeze_backbone"], sort=False):
+        targets = group[labels].to_numpy()
+        scores = group[[f"{label}_probability" for label in labels]].to_numpy()
+        decisions = group[[f"{label}_prediction" for label in labels]].to_numpy()
+        baseline = majority_by_fold[group["fold"].to_numpy() - 1]
+        pooled_labels, _ = classification_metrics(targets, scores, labels, decisions=decisions)
+        pooled.append({
+            "backbone": backbone,
+            "freeze_backbone": freeze,
+            "images": len(group),
+            "macro_auroc": pooled_labels["auroc"].mean(),
+            "macro_average_precision": pooled_labels["average_precision"].mean(),
+            "macro_f1": pooled_labels["f1"].mean(),
+            "exact_match_accuracy": accuracy_score(targets, decisions),
+            "majority_baseline_accuracy": accuracy_score(targets, baseline),
+        })
+    pd.DataFrame(pooled).to_csv(output / "pooled_metrics.csv", index=False)
+    summary = metrics.drop(columns=["fold", "positives"]).groupby(
+        ["backbone", "freeze_backbone", "label"]
+    ).agg(["mean", "std"])
+    summary.columns = [f"{metric}_{stat}" for metric, stat in summary.columns]
+    summary = summary.reset_index()
+    summary.to_csv(output / "summary.csv", index=False)
+    print(summary.round(4).to_string(index=False))
+    plot_sweep(metrics, predictions, config.data.labels, output / "plots", config.trainer.threshold)
 
 
 def regenerate_plots(run):

@@ -45,7 +45,7 @@ def attach_preprocessed_images(frame, manifest_path, data_root):
 
 
 def generate_preprocessed_images(frame, output):
-    from cornea.medsam import MedSAMPreprocessor
+    from .segmentation import MedSAMPreprocessor
 
     preprocess = MedSAMPreprocessor()
     image_dir = output / "preprocessed"

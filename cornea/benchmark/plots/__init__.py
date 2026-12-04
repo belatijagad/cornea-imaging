@@ -4,7 +4,7 @@ from .confusion import (
     plot_per_label_confusion_matrices,
     plot_sweep_confusion_matrices,
 )
-from .metrics import plot_experiment_comparison, plot_sweep_roc_curves
+from .performance import plot_experiment_comparison, plot_sweep_roc_curves
 
 
 def plot_sweep(metrics, predictions, labels, output_dir, threshold):

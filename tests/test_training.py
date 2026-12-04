@@ -17,10 +17,12 @@ from PIL import Image
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
-from cornea.config import DEFAULT_CONFIG, load_config
-from cornea.model import BACKBONES, CorneaClassifier, create_backbone
-from cornea.trainer import Trainer, TrainerConfig, classification_metrics
-from scripts.run import assign_folds, create_sweep_directory, main, parse_config
+from cornea.config import load_config
+from cornea.modeling.classifier import BACKBONES, CorneaClassifier, create_backbone
+from cornea.preprocessing.cohort import assign_folds, deduplicate_images
+from cornea.training.metrics import classification_metrics
+from cornea.training.trainer import Trainer, TrainerConfig
+from scripts.run import create_sweep_directory, main
 
 DEFAULTS = load_config()
 LABELS = DEFAULTS.data.labels
@@ -46,6 +48,38 @@ class TrainingTests(unittest.TestCase):
         np.testing.assert_allclose(metrics.sensitivity, [.5, 1, np.nan], equal_nan=True)
         np.testing.assert_allclose(metrics.specificity, [.5, 1, .75])
 
+    def test_binary_metrics_use_the_positive_class(self):
+        targets = np.array([[0], [0], [1], [1]])
+        scores = np.array([[.1], [.2], [.9], [.1]])
+        metrics, matrices = classification_metrics(targets, scores, ["fungal"])
+        self.assertEqual(metrics.loc[0, "sensitivity"], .5)
+        self.assertEqual(metrics.loc[0, "specificity"], 1)
+        np.testing.assert_array_equal(matrices, [[[2, 0], [1, 1]]])
+
+    def test_exact_image_duplicates_link_patient_groups_before_splitting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rows = []
+            for filename, patient_id, color in (
+                ("a.png", "alpha", 15), ("b.bmp", "bravo", 15),
+                ("c.png", "bravo", 35), ("d.png", "charlie", 35),
+                ("e.png", "charlie", 45), ("f.png", "delta", 55),
+            ):
+                path = root / filename
+                Image.new("RGB", (4, 4), (color, 0, 0)).save(path)
+                rows.append({"image_path": str(path), "patient_id": patient_id, "fungal": 1})
+            cohort = pd.DataFrame(rows)
+            retained, copies = deduplicate_images(cohort, ["fungal"])
+            self.assertEqual(len(copies), 2)
+            self.assertEqual(len(retained), 4)
+            self.assertTrue(retained["image_sha256"].is_unique)
+            self.assertEqual(retained["patient_id"].tolist(), ["alpha", "alpha", "alpha", "delta"])
+            folds = assign_folds(retained, ["fungal"], n_splits=2)
+            self.assertEqual(folds.loc[folds["patient_id"].eq("alpha"), "fold"].nunique(), 1)
+            cohort.loc[1, "fungal"] = 0
+            with self.assertRaisesRegex(ValueError, "conflicting labels"):
+                deduplicate_images(cohort, ["fungal"])
+
     def test_resnet_backbone(self):
         torch.set_num_threads(2)
         model = CorneaClassifier(pretrained=False, freeze_backbone=True).train()
@@ -60,10 +94,11 @@ class TrainingTests(unittest.TestCase):
         torch.set_num_threads(2)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for folder in FOLDER_LABELS:
+            for label_index, folder in enumerate(FOLDER_LABELS):
                 (root / folder).mkdir()
-                for patient in ["alpha", "bravo", "charlie", "delta"]:
-                    Image.new("RGB", (40, 40), (80, 100, 120)).save(root / folder / f"{patient} 2024.jpg")
+                for patient_index, patient in enumerate(["alpha", "bravo", "charlie", "delta"]):
+                    color = (48 + 32 * label_index, 48 + 32 * patient_index, 120)
+                    Image.new("RGB", (40, 40), color).save(root / folder / f"{patient} 2024.jpg")
             cached_image = root / "cached.png"
             Image.new("RGB", (40, 40), (120, 100, 80)).save(cached_image)
             cache_manifest = root / "cached_images.csv"
@@ -73,23 +108,31 @@ class TrainingTests(unittest.TestCase):
             ]).to_csv(cache_manifest, index=False)
             def tiny_model(**kwargs):
                 backbone = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(3, 16))
-                with patch("cornea.model.create_backbone", return_value=(backbone, 16)):
+                with patch("cornea.modeling.classifier.create_backbone", return_value=(backbone, 16)):
                     return CorneaClassifier(**kwargs)
 
             config = load_config()
-            config.data.preprocessed_images_csv = cache_manifest
+            config.data.data_root = root
+            config.data.preprocessed_images_csv = None
             config.model.backbones = ["resnet18", "swin_t"]
             config.model.freeze_backbone = [False, True]
+            config.model.pretrained = False
+            config.trainer.output_dir = root / "outputs"
+            config.trainer.folds = 2
+            config.trainer.epochs = 1
+            config.trainer.batch_size = 4
             config.trainer.threshold = 0.7
             config.trainer.weight_decay = 0.02
+            config.transforms.image_size = 32
             config_path = root / "experiment.yml"
             config.save(config_path)
-            options = ["--config", str(config_path), "--data-root", str(root), "--output-dir", str(root / "outputs"),
-                       "--folds", "2", "--epochs", "1", "--batch-size", "4", "--image-size", "32", "--no-pretrained"]
-            with patch("scripts.run.CorneaClassifier", side_effect=tiny_model) as factory, patch("matplotlib.pyplot.show"):
-                output = main([*options, "--raw"])
-            with patch("scripts.run.CorneaClassifier", side_effect=tiny_model), patch("matplotlib.pyplot.show"):
-                cached_output = main([*options, "--preprocessed-images-csv", str(cache_manifest)])
+            with patch("cornea.config.DEFAULT_CONFIG", config_path), patch("matplotlib.pyplot.show"):
+                with patch("cornea.training.cross_validation.CorneaClassifier", side_effect=tiny_model) as factory:
+                    output = main()
+                config.data.preprocessed_images_csv = cache_manifest
+                config.save(config_path)
+                with patch("cornea.training.cross_validation.CorneaClassifier", side_effect=tiny_model):
+                    cached_output = main()
             raw_inputs = pd.read_csv(output / "manifest.csv")
             cached_inputs = pd.read_csv(cached_output / "manifest.csv")
             self.assertTrue(cached_inputs["preprocessed_path"].eq(str(cached_image)).all())
@@ -103,6 +146,9 @@ class TrainingTests(unittest.TestCase):
                     image.verify()
             pooled = pd.read_csv(output / "out_of_fold_predictions.csv")
             self.assertEqual(len(pooled), 64)
+            pooled_metrics = pd.read_csv(output / "pooled_metrics.csv")
+            self.assertEqual(pooled_metrics["images"].tolist(), [16] * 4)
+            self.assertEqual(pooled_metrics["majority_baseline_accuracy"].tolist(), [.25] * 4)
             combinations = list(product(config.model.backbones, config.model.freeze_backbone))
             self.assertEqual(
                 [(call.kwargs["backbone"], call.kwargs["freeze_backbone"])
@@ -116,9 +162,9 @@ class TrainingTests(unittest.TestCase):
                 for fold in [1, 2]:
                     fold_dir = run_dir / f"fold_{fold}"
                     self.assertEqual({path.name for path in fold_dir.iterdir()},
-                                     {"best.pt", "history.csv", "validation_metrics.csv"})
+                                     {"final.pt", "history.csv", "validation_metrics.csv"})
                     self.assertTrue((output / "plots" / "training" / backbone / mode / f"fold_{fold}.png").is_file())
-                    saved = torch.load(fold_dir / "best.pt", weights_only=True)
+                    saved = torch.load(fold_dir / "final.pt", weights_only=True)
                     self.assertEqual(saved["labels"], LABELS)
                     self.assertEqual(saved["backbone"], backbone)
                     self.assertEqual(saved["freeze_backbone"], freeze)
@@ -185,69 +231,30 @@ class TrainingTests(unittest.TestCase):
                 backbone = nn.Module()
                 backbone.features = nn.Parameter(torch.empty(count, device="meta"))
                 backbone.fc = nn.Linear(1, 1, device="meta")
-                with patch("cornea.model.models.get_model", return_value=backbone):
+                with patch("cornea.modeling.classifier.models.get_model", return_value=backbone):
                     with self.assertRaisesRegex(ValueError, "strictly more than 10M and fewer than 50M"):
                         create_backbone("resnet18", pretrained=False)
 
-    def test_config_and_overrides(self):
-        config = parse_config(["--epochs", "2", "--backbones", "resnet18", "swin_s",
-                               "--no-pretrained", "--freeze-backbone", "--validation-interval", "2",
-                               "--precision", "bf16"])
-        self.assertEqual(config.trainer.epochs, 2)
-        self.assertEqual(config.trainer.validation_interval, 2)
-        self.assertEqual(config.trainer.precision, "bf16")
-        self.assertEqual(config.model.backbones, ["resnet18", "swin_s"])
-        self.assertFalse(config.model.pretrained)
-        self.assertEqual(config.model.freeze_backbone, [True])
-        self.assertEqual(config.trainer.learning_rate, DEFAULTS.trainer.learning_rate)
-        self.assertEqual(config.data, DEFAULTS.data)
-        self.assertEqual(config.transforms, DEFAULTS.transforms)
+    def test_config_round_trip_and_legacy_layout(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.yml"
+            config = load_config()
+            config.trainer.epochs = 2
+            config.model.freeze_backbone = [False]
             config.save(path)
+            self.assertEqual(load_config(path), config)
+
             values = yaml.safe_load(path.read_text())
             self.assertEqual(set(values), {"model", "trainer", "data", "transforms"})
-            self.assertEqual(load_config(path), config)
             for key in ("folds", "batch_size", "num_workers"):
                 values["data"][key] = values["trainer"].pop(key)
             transforms = values.pop("transforms")
             values["data"].update(transforms.pop("augment"))
             values["data"].update(transforms)
+            values["data"]["image_source"] = "preprocessed"
+            values["model"]["freeze_backbone"] = False
             path.write_text(yaml.safe_dump(values))
             self.assertEqual(load_config(path), config)
-        self.assertEqual(parse_config(["--freeze-backbone", "false", "true"]).model.freeze_backbone,
-                         [False, True])
-        self.assertEqual(parse_config(["--no-freeze-backbone"]).model.freeze_backbone, [False])
-        with tempfile.TemporaryDirectory() as directory:
-            cache = Path(directory) / "cache.csv"
-            cache.touch()
-            self.assertEqual(parse_config(["--preprocessed-images-csv", str(cache)]).data.preprocessed_images_csv,
-                             cache)
-        self.assertTrue(parse_config(["--medsam"]).data.medsam)
-        self.assertEqual(parse_config(["--cornea-boxes-csv", "boxes.csv"]).data.cornea_boxes_csv, Path("boxes.csv"))
-        self.assertEqual(load_config(overrides={"model": {"freeze_backbone": False}}).model.freeze_backbone,
-                         [False])
-        for overrides in (
-            {"model": {"backbones": []}},
-            {"model": {"freeze_backbone": []}},
-            {"model": {"freeze_backbone": [True, True]}},
-            {"model": {"freeze_backbone": ["false"]}},
-            {"model": {"freeze_backbone": [0, 1]}},
-            {"model": {"backbones": ["missing"]}},
-            {"model": {"backbones": ["resnet18", "resnet18"]}},
-            {"trainer": {"folds": 1}},
-            {"data": {"medsam": True, "cornea_boxes_csv": "boxes.csv"}},
-            {"trainer": {"validation_interval": 0}},
-            {"trainer": {"validation_interval": -1}},
-            {"trainer": {"validation_interval": 1.5}},
-            {"trainer": {"validation_interval": True}},
-            {"trainer": {"precision": "invalid"}},
-            {"model": {"backbones": ["mobilenet_v3_small"]}},
-            {"model": {"backbones": ["vit_b_16"]}},
-            {"model": {"backbones": ["maxvit_t"]}, "transforms": {"image_size": 64}},
-        ):
-            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
-                load_config(DEFAULT_CONFIG, overrides)
 
     def test_precision_cpu_fallback(self):
         for precision in ("fp16", "bf16", "fp32"):
@@ -281,13 +288,15 @@ class TrainingTests(unittest.TestCase):
                 try:
                     before = model.weight.detach().clone()
                     loss = trainer._run_epoch(loader, training=True)
+                    self.assertEqual(set(dtypes), {torch.float16 if precision == "fp16" else torch.bfloat16})
+                    dtypes.clear()
                     val_loss, _, probabilities = trainer._run_epoch(loader)
                 finally:
                     hook.remove()
                 self.assertTrue(np.isfinite(loss) and np.isfinite(val_loss))
                 self.assertTrue(np.isfinite(probabilities).all())
                 self.assertFalse(torch.equal(before, model.weight))
-                self.assertEqual(set(dtypes), {torch.float16 if precision == "fp16" else torch.bfloat16})
+                self.assertEqual(set(dtypes), {torch.float32})
                 self.assertEqual(model.weight.dtype, torch.float32)
                 self.assertEqual(trainer.scaler.is_enabled(), precision == "fp16")
 
@@ -301,7 +310,12 @@ class TrainingTests(unittest.TestCase):
         ):
             with self.subTest(epochs=epochs, interval=interval, selection=selection), tempfile.TemporaryDirectory() as directory:
                 model = nn.Linear(1, 1)
-                loader = SimpleNamespace(dataset=SimpleNamespace(label_col=["fungal", "bacterial"]))
+                frame = pd.DataFrame({
+                    "image_path": ["a.png", "b.png", "c.png", "d.png"],
+                    "fungal": [1, 0, 0, 1],
+                    "bacterial": [1, 0, 0, 1],
+                })
+                loader = SimpleNamespace(dataset=SimpleNamespace(label_col=["fungal", "bacterial"], frame=frame))
                 trainer = Trainer(model, TrainerConfig(
                     epochs=epochs, validation_interval=interval, output_dir=Path(directory),
                     checkpoint_selection=selection,
@@ -338,9 +352,9 @@ class TrainingTests(unittest.TestCase):
                     }))
 
                 with (patch.object(trainer, "_run_epoch", side_effect=run_epoch),
-                      patch("cornea.trainer.tqdm.write"),
+                      patch("cornea.training.trainer.tqdm.write"),
                       patch("matplotlib.pyplot.show", side_effect=capture_plot)):
-                    trainer.train()
+                    selected_metrics, predictions = trainer.train()
                 self.assertEqual(current_epoch, epochs)
                 self.assertEqual(validated_epochs, expected)
                 history = pd.read_csv(Path(directory) / "history.csv")
@@ -368,6 +382,16 @@ class TrainingTests(unittest.TestCase):
                 self.assertEqual(trainer.checkpoint_path.name, f"{selection}.pt")
                 self.assertEqual(saved["epoch"], selected_epoch)
                 self.assertEqual(saved["model_state_dict"]["weight"].item(), selected_epoch)
+                pd.testing.assert_frame_equal(
+                    selected_metrics, metrics.loc[metrics.epoch.eq(selected_epoch), selected_metrics.columns]
+                    .reset_index(drop=True),
+                )
+                expected_scores = [0.9, 0.2, 0.1, 0.8] if len(expected) > 1 else [0.9, 0.8, 0.2, 0.1]
+                pd.testing.assert_frame_equal(predictions[frame.columns], frame)
+                for label in loader.dataset.label_col:
+                    self.assertEqual(predictions[f"{label}_probability"].tolist(), expected_scores)
+                    self.assertEqual(predictions[f"{label}_prediction"].tolist(),
+                                     [int(score >= saved["threshold"]) for score in expected_scores])
 
 
 

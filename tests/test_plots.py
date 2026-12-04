@@ -11,13 +11,13 @@ import numpy as np
 import pandas as pd
 from PIL import Image
 
-from cornea.plots.confusion import (
+from cornea.benchmark.plots.confusion import (
     _draw_matrix,
     plot_per_label_confusion_matrices,
     plot_sweep_confusion_matrices,
 )
-from cornea.plots.metrics import plot_experiment_comparison
-from cornea.plots.style import save_figure
+from cornea.benchmark.plots.performance import plot_experiment_comparison
+from cornea.plot_style import save_figure
 
 
 class PlotTests(unittest.TestCase):
@@ -56,7 +56,7 @@ class PlotTests(unittest.TestCase):
             for fold, score in [(1, baseline + gain), (2, baseline + gain + .01)]
         ])
         with tempfile.TemporaryDirectory() as directory, patch(
-            "cornea.plots.metrics.save_figure", wraps=save_figure,
+            "cornea.benchmark.plots.performance.save_figure", wraps=save_figure,
         ) as save:
             path = Path(directory) / "comparison.png"
             plot_experiment_comparison(metrics, path)
@@ -103,7 +103,7 @@ class PlotTests(unittest.TestCase):
             columns=labels + [f"{label}_prediction" for label in labels],
         ).assign(backbone="resnet18", freeze_backbone=False)
         with tempfile.TemporaryDirectory() as directory, patch(
-            "cornea.plots.confusion._draw_matrix", wraps=_draw_matrix,
+            "cornea.benchmark.plots.confusion._draw_matrix", wraps=_draw_matrix,
         ) as draw:
             plot_sweep_confusion_matrices(predictions, labels, directory)
             self.assertEqual(list(Path(directory).iterdir()), [Path(directory) / "confusion_matrices_unfrozen.png"])

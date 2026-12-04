@@ -1,58 +1,18 @@
 import json
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 import numpy as np
 import pandas as pd
-import torch
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import normalize
-from torch.utils.data import DataLoader
 
-from cornea.checkpoints import checkpoint_path as checkpoint_path
-from cornea.checkpoints import load_checkpoint
 from cornea.config import load_config
-from cornea.dataset import CorneaDataset, load_manifest, make_transforms
-from cornea.model import CorneaClassifier
-from cornea.plots.embeddings import COMPONENTS, plot_projection
+from cornea.preprocessing.cohort import load_manifest
+from cornea.training.checkpoints import checkpoint_path
+from cornea.training.inference import load_embeddings
 
-
-def load_embeddings(frame, config, backbone, checkpoint, cache):
-    cached = cache.exists()
-    if cached:
-        features = np.load(cache)
-    else:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        model = CorneaClassifier(
-            num_labels=len(config.data.labels), pretrained=checkpoint is None, backbone=backbone,
-        )
-        if checkpoint is not None:
-            load_checkpoint(model, checkpoint)
-        model.to(device).eval()
-        loader = DataLoader(
-            CorneaDataset(frame, make_transforms(config.transforms), config.data.labels),
-            batch_size=config.trainer.batch_size, num_workers=config.trainer.num_workers,
-        )
-        print(f"Extracting {backbone} features on {device}", flush=True)
-        with torch.inference_mode():
-            features = np.concatenate([
-                model.backbone(images.to(device)).float().cpu().numpy()
-                for images, _ in loader
-            ])
-    if features.ndim != 2 or len(features) != len(frame) or not np.isfinite(features).all():
-        raise ValueError(f"Embeddings must contain one finite feature vector per manifest row: {cache}")
-    if not cached:
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        with NamedTemporaryFile(dir=cache.parent, delete=False) as file:
-            temporary = Path(file.name)
-            try:
-                np.save(file, features)
-                file.close()
-                temporary.replace(cache)
-            finally:
-                temporary.unlink(missing_ok=True)
-    return features
+from .plots.embedding_projection import COMPONENTS, plot_projection
 
 
 def project_embeddings(run, backbone, mode="unfrozen", fold=1, *, base=False, clusters=3, plot_root=None):

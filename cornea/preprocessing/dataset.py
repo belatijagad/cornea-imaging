@@ -1,11 +1,10 @@
 import numpy as np
-import pandas as pd
 import torch
 from PIL import Image, ImageDraw, ImageOps
 from torch.utils.data import Dataset
 from torchvision import transforms
 
-from cornea.preprocessing import CORNEA_BOX_COLUMNS
+from .image_preparation import CORNEA_BOX_COLUMNS
 
 
 class CorneaDataset(Dataset):
@@ -47,11 +46,3 @@ def make_transforms(config, training=False):
         operations += [transforms.RandomHorizontalFlip(config.augment.horizontal_flip_probability),
                        transforms.RandomRotation(config.augment.rotation_degrees)]
     return transforms.Compose(operations + [transforms.ToTensor(), transforms.Normalize(config.mean, config.std)])
-
-
-def load_manifest(run, config):
-    frame = pd.read_csv(run / "manifest.csv", dtype={"patient_id": "string"})
-    frame["image_path"] = frame["image_path"].map(lambda path: str((config.data.data_root / path).resolve()))
-    if "preprocessed_path" in frame:
-        frame["preprocessed_path"] = frame["preprocessed_path"].map(lambda path: str((run / path).resolve()))
-    return frame

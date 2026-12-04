@@ -6,16 +6,23 @@ import pandas as pd
 from scipy.optimize import linear_sum_assignment
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
-from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score
+from sklearn.metrics import (
+    accuracy_score,
+    balanced_accuracy_score,
+    confusion_matrix,
+    f1_score,
+    pairwise_distances_argmin,
+)
 from sklearn.preprocessing import normalize
 
-from cornea.checkpoints import checkpoint_path
 from cornea.config import load_config
-from cornea.dataset import load_manifest
-from cornea.embeddings import load_embeddings
-from cornea.plots.clustering import plot_boundary_slices
-from cornea.plots.embeddings import CLASS_NAMES
-from cornea.reports import write_classification_report
+from cornea.preprocessing.cohort import load_manifest
+from cornea.training.checkpoints import checkpoint_path
+from cornea.training.inference import load_embeddings
+
+from .plots.decision_boundaries import plot_boundary_slices
+from .plots.embedding_projection import CLASS_NAMES
+from .reports import write_classification_report
 
 
 def clustering_cases(frame, config, exclude_other):
@@ -65,9 +72,8 @@ def evaluate_clustering(run, backbone="resnet18", *, exclude_other=False):
         kmeans = KMeans(n_clusters=n_classes, n_init=30, random_state=config.trainer.seed).fit(
             pca.transform(features[train])
         )
-        counts = np.zeros((n_classes, n_classes), dtype=int)
-        np.add.at(counts, (kmeans.labels_, targets[train]), 1)
-        clusters, matched_classes = linear_sum_assignment(-counts)
+        counts = confusion_matrix(kmeans.labels_, targets[train], labels=classes)
+        clusters, matched_classes = linear_sum_assignment(counts, maximize=True)
         mapping = np.empty(n_classes, dtype=int)
         mapping[clusters] = matched_classes
         guess = mapping[kmeans.predict(pca.transform(features[held_out]))]
@@ -131,8 +137,7 @@ def plot_cluster_boundaries(run, backbone="resnet18", *, exclude_other=False):
         bounds = zip(low - padding, high + padding, strict=True)
         xx, yy = np.meshgrid(*(np.linspace(lo, hi, 350) for lo, hi in bounds))
         grid = np.column_stack([xx.ravel(), yy.ravel(), np.full(xx.size, pc3)])
-        distances = ((grid[:, None] - centers) ** 2).sum(axis=2)
-        regions = mapping[distances.argmin(axis=1)].reshape(xx.shape)
+        regions = mapping[pairwise_distances_argmin(grid, centers)].reshape(xx.shape)
         panels.append((xx, yy, regions, xyz[held_out], labels[held_out]))
         slices.append({"fold": fold, "pc3_slice": pc3, "held_out_images": int(held_out.sum())})
     plot_boundary_slices(panels, names, backbone, output)

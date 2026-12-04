@@ -3,8 +3,9 @@ import numpy as np
 from matplotlib.colors import ListedColormap
 from matplotlib.lines import Line2D
 
-from .embeddings import CLASS_COLORS
-from .style import INK, PAPER, STYLE, figure_grid, save_figure
+from cornea.plot_style import INK, PAPER, STYLE, figure_grid, save_figure
+
+from .embedding_projection import CLASS_COLORS
 
 
 def _draw_boundaries(ax, xx, yy, regions, xyz, labels, names, title):

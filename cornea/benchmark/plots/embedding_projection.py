@@ -4,7 +4,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 
-from .style import INK, PAPER, SERIES_COLORS, STYLE, save_figure
+from cornea.plot_style import INK, PAPER, SERIES_COLORS, STYLE, save_figure
 
 COMPONENTS = ["PC1", "PC2", "PC3"]
 CLASS_NAMES = ["Fungi", "Bacteria", "Other", "Mixed"]

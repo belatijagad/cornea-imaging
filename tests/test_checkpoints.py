@@ -7,13 +7,13 @@ from unittest.mock import patch
 import torch
 from torch import nn
 
-from cornea.checkpoints import CheckpointStore, load_checkpoint
-from cornea.model import CorneaClassifier
+from cornea.modeling.classifier import CorneaClassifier
+from cornea.training.checkpoints import CheckpointStore, load_checkpoint
 
 
 def make_model(frozen=True):
     backbone = nn.Sequential(nn.Linear(4, 64), nn.BatchNorm1d(64), nn.ReLU())
-    with patch("cornea.model.create_backbone", return_value=(backbone, 64)):
+    with patch("cornea.modeling.classifier.create_backbone", return_value=(backbone, 64)):
         return CorneaClassifier(pretrained=False, freeze_backbone=frozen)
 
 
